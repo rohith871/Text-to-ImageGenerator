@@ -1,0 +1,9 @@
+﻿torch
+torchvision
+diffusers
+peft
+transformers
+sentence-transformers
+accelerate
+pillow
+gradio
