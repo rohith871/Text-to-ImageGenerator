@@ -5,6 +5,7 @@ from typing import List, Optional, Tuple
 import gradio as gr
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from diffusers import AutoencoderKL, StableDiffusionPipeline, UNet2DConditionModel
 from peft import PeftModel
@@ -12,12 +13,17 @@ from PIL import Image
 
 from src.task2_embeddings import TransformerTextEncoder
 from src.task3_cgan import DEFAULT_FLOWER_CLASSES
-from src.task4_attn_gan import AttnCondGenerator, generate_attn_flowers_by_class
+from src.task4_attn_gan import (
+    AttnCondGenerator,
+    generate_attn_flowers_by_class,
+    load_attn_generator_from_state_dict,
+)
 from src.task5_evaluation import build_text_prompts
 
 MODEL_ID = "runwayml/stable-diffusion-v1-5"
 LORA_DIR = Path("outputs/task6_sd_lora/lora_unet")
 TASK4_CKPT = Path("outputs/task4_attn_gan/ema_generator.pt")
+TASK4_META = Path("outputs/task4_attn_gan/checkpoint_meta.json")
 METRICS_JSON = Path("outputs/task5_metrics.json")
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -28,7 +34,8 @@ _sd_loaded_lora: Optional[bool] = None
 _sd_status: str = "Not loaded"
 _vae_fp32: Optional[AutoencoderKL] = None
 
-_attn_gen: Optional[AttnCondGenerator] = None
+_attn_gen: Optional[nn.Module] = None
+_attn_ckpt_note: str = "Not loaded"
 _text_enc: Optional[TransformerTextEncoder] = None
 _class_embs: Optional[torch.Tensor] = None
 
@@ -177,8 +184,23 @@ def generate_task6_sd(
     return img, f"{status} | {res}x{res} | seed={actual_seed}{retry_note}"
 
 
-def _ensure_task4_router() -> Tuple[AttnCondGenerator, TransformerTextEncoder, torch.Tensor, str]:
-    global _attn_gen, _text_enc, _class_embs
+def _read_task4_meta() -> dict:
+    meta_path = TASK4_CKPT.parent / "checkpoint_meta.json"
+    candidate = meta_path if meta_path.exists() else TASK4_META
+    if candidate.exists():
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _ensure_task4_router(
+    force_reload: bool = False,
+) -> Tuple[nn.Module, TransformerTextEncoder, torch.Tensor, str]:
+    global _attn_gen, _attn_ckpt_note, _text_enc, _class_embs
     if _text_enc is None or _class_embs is None:
         enc = TransformerTextEncoder(
             model_name="sentence-transformers/all-MiniLM-L6-v2",
@@ -189,34 +211,57 @@ def _ensure_task4_router() -> Tuple[AttnCondGenerator, TransformerTextEncoder, t
         _text_enc = enc
         _class_embs = embs
 
-    if _attn_gen is None:
-        gen = AttnCondGenerator(z_dim=100, num_classes=len(DEFAULT_FLOWER_CLASSES)).to(DEVICE)
+    if _attn_gen is None or force_reload:
+        meta = _read_task4_meta()
+        z_dim = int(meta.get("z_dim", 100))
+        emb_dim = int(meta.get("emb_dim", 32))
+        num_classes = int(meta.get("num_classes", len(DEFAULT_FLOWER_CLASSES)))
+        base_ch = int(meta.get("base_ch", 64))
+
         if TASK4_CKPT.exists():
             try:
-                state = torch.load(TASK4_CKPT, map_location=DEVICE, weights_only=True)
+                raw_state = torch.load(TASK4_CKPT, map_location="cpu", weights_only=True)
             except TypeError:
-                state = torch.load(TASK4_CKPT, map_location=DEVICE)
-            gen.load_state_dict(state)
+                raw_state = torch.load(TASK4_CKPT, map_location="cpu")
+
+            if isinstance(raw_state, dict):
+                state = raw_state.get("ema_state_dict", raw_state.get("state_dict", raw_state))
+            else:
+                raise ValueError(f"Unexpected checkpoint format at {TASK4_CKPT}: {type(raw_state)}")
+
+            gen, arch_info = load_attn_generator_from_state_dict(
+                state=state,
+                z_dim=z_dim,
+                emb_dim=emb_dim,
+                num_classes=num_classes,
+                base_ch=base_ch,
+                device=DEVICE,
+            )
             _attn_gen = gen.eval()
-            note = f"Loaded Task 4 EMA weights from {TASK4_CKPT}"
+            _attn_ckpt_note = f"Trained Task 4 loaded: {TASK4_CKPT} ({arch_info})"
         else:
+            gen = AttnCondGenerator(
+                z_dim=z_dim,
+                emb_dim=emb_dim,
+                num_classes=num_classes,
+                base_ch=base_ch,
+            ).to(DEVICE)
             _attn_gen = gen.eval()
-            note = (
+            _attn_ckpt_note = (
                 f"Note: {TASK4_CKPT} not found; using fresh AttnCondGenerator weights "
                 "(Task 6 LoRA remains the primary trained checkpoint)."
             )
-    else:
-        note = f"Task 4 generator ready on {DEVICE}"
 
-    return _attn_gen, _text_enc, _class_embs, note
+    return _attn_gen, _text_enc, _class_embs, _attn_ckpt_note
 
 
 def generate_task4_attn_gan(
     prompt_or_label: str,
     class_override: str,
     seed: int,
+    force_reload: bool = False,
 ) -> Tuple[List[Image.Image], str]:
-    gen, enc, class_embs, note = _ensure_task4_router()
+    gen, enc, class_embs, note = _ensure_task4_router(force_reload=bool(force_reload))
     seed_int = int(seed)
     actual_seed = int(torch.randint(0, 2**31 - 1, (1,)).item()) if seed_int < 0 else seed_int
 
@@ -232,11 +277,12 @@ def generate_task4_attn_gan(
         matched_name = DEFAULT_FLOWER_CLASSES[class_idx]
         routing_msg = f"Routed '{query_text}' -> {matched_name} (cos={sims[class_idx].item():.3f})"
 
+    z_dim = int(getattr(gen, "z_dim", 100))
     imgs_01 = generate_attn_flowers_by_class(
         gen,
         class_idx=class_idx,
         num_samples=4,
-        z_dim=100,
+        z_dim=z_dim,
         seed=actual_seed,
         device=DEVICE,
     )
@@ -297,6 +343,7 @@ def build_demo() -> gr.Blocks:
                         label="Class Override",
                     )
                     t4_seed = gr.Number(value=200, label="Seed (-1 for random)")
+                    t4_reload = gr.Checkbox(label="Force reload checkpoint from disk", value=False)
                     t4_btn = gr.Button("Generate 64x64 Attn-GAN Samples", variant="primary")
                 with gr.Column():
                     t4_gallery = gr.Gallery(
@@ -308,7 +355,7 @@ def build_demo() -> gr.Blocks:
                     t4_status_box = gr.Textbox(label="Routing & Checkpoint Status", interactive=False)
             t4_btn.click(
                 generate_task4_attn_gan,
-                inputs=[t4_prompt, t4_class, t4_seed],
+                inputs=[t4_prompt, t4_class, t4_seed, t4_reload],
                 outputs=[t4_gallery, t4_status_box],
             )
 
@@ -317,6 +364,8 @@ def build_demo() -> gr.Blocks:
             with gr.Row():
                 if Path("outputs/task5_gan_comparison.png").exists():
                     gr.Image(value="outputs/task5_gan_comparison.png", label="Task 5 Comparison", height=360)
+                if Path("outputs/task4_attn_gan_flowers_results.png").exists():
+                    gr.Image(value="outputs/task4_attn_gan_flowers_results.png", label="Task 4 Attn-GAN Results", height=360)
                 if Path("outputs/task6_sd_lora_results.png").exists():
                     gr.Image(value="outputs/task6_sd_lora_results.png", label="Task 6 LoRA Results", height=360)
 
@@ -332,3 +381,4 @@ if __name__ == "__main__":
         server_port=7861,
         show_error=True,
     )
+    
