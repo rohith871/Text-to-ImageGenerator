@@ -1,0 +1,18 @@
+{
+  "z_dim": 100,
+  "emb_dim": 32,
+  "num_classes": 10,
+  "base_ch": 64,
+  "class_names": [
+    "pink primrose",
+    "sunflower",
+    "rose",
+    "lotus",
+    "water lily",
+    "daffodil",
+    "snapdragon",
+    "columbine",
+    "passion flower",
+    "hibiscus"
+  ]
+}
