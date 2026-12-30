@@ -1,0 +1,10 @@
+﻿data/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.gradio/
+outputs/task6_sd_lora/checkpoint-*
+*.pt
+*.pth
+*.safetensors
+*.bin

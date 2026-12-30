@@ -1,0 +1,35 @@
+{
+  "feature_backend": "inception_v3_pool3",
+  "num_classes": 10,
+  "class_names": [
+    "pink primrose",
+    "sunflower",
+    "rose",
+    "lotus",
+    "water lily",
+    "daffodil",
+    "snapdragon",
+    "columbine",
+    "passion flower",
+    "hibiscus"
+  ],
+  "text_encoder": "sentence-transformers/all-MiniLM-L6-v2",
+  "text_embedding_shape": [
+    10,
+    384
+  ],
+  "task3": {
+    "fd": 261.3311117890506,
+    "class_cosine": 0.6273870646953583,
+    "final_d_loss": 0.6264512617337076,
+    "final_g_loss": 1.1455129024229551
+  },
+  "task4": {
+    "fd": 231.10301114243657,
+    "class_cosine": 0.6951306641101838,
+    "final_d_loss": 1.1389921150709454,
+    "final_g_loss": 0.9364742349441114,
+    "final_gamma_g": 0.15219441056251526,
+    "final_gamma_d": 0.21605534851551056
+  }
+}

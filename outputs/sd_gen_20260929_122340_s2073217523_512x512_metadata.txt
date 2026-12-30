@@ -1,0 +1,13 @@
+Stable Diffusion Generation Metadata
+========================================
+prompt: a cat sitting on a chair
+negative_prompt: 
+width: 512
+height: 512
+steps: 20
+guidance_scale: 7.5
+scheduler: euler_a
+seed: 2073217523
+generation_time: 8.74
+device: cuda
+dtype: torch.float16
